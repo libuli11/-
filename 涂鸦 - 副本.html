@@ -1,0 +1,189 @@
+        // ====================================================================
+        // THREE.JS 基础初始化
+        // ====================================================================
+        const container = document.getElementById('three-container'); // 使用新的容器
+        const scene = new THREE.Scene();
+        // 使用一个较宽的 FOV 和较小的 Z 距离，以模拟 AR 感觉
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        
+        // 渲染器设置
+        renderer.setClearColor(0x000000, 0); // 确保背景透明
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        container.appendChild(renderer.domElement); // 将 canvas 添加到容器
+        camera.position.z = 10;
+        
+        // 添加灯光
+        scene.add(new THREE.AmbientLight(0xaaaaaa, 0.5));
+        scene.add(new THREE.PointLight(0xffffff, 20, 50));
+
+        // ====================================================================
+        // 核心：BufferGeometry 绘制管理
+        // ====================================================================
+        
+        let isDrawing = false;
+        let activeLine = null;
+        let lineVertices = [];
+        const drawnLines = [];
+        const MAX_VERTICES = 50000; 
+
+        // 使用 LineBasicMaterial 或 LineDashedMaterial
+        const drawingMaterial = new THREE.LineBasicMaterial({
+            color: 0x00ffaa, 
+            linewidth: 3,
+            transparent: true,
+            opacity: 0.9,
+            blending: THREE.AdditiveBlending 
+        });
+
+        function startNewDrawing() {
+            // 每次开始绘制时，创建新的 BufferGeometry 和 Line 对象
+            activeLine = new THREE.Line(
+                new THREE.BufferGeometry(),
+                drawingMaterial.clone() 
+            );
+            // 预分配足够的空间给顶点属性
+            activeLine.geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(MAX_VERTICES * 3), 3));
+            activeLine.geometry.setDrawRange(0, 0);
+            lineVertices = [];
+            drawnLines.push(activeLine);
+            scene.add(activeLine);
+            isDrawing = true;
+        }
+
+        function addPointToLine(x, y, z) {
+            if (!activeLine || lineVertices.length >= MAX_VERTICES * 3) return;
+
+            // 写入新的 3D 坐标
+            lineVertices.push(x, y, z);
+            
+            const positionAttribute = activeLine.geometry.attributes.position;
+            const drawCount = lineVertices.length / 3;
+
+            // 更新 Float32Array
+            positionAttribute.set(lineVertices, 0);
+            positionAttribute.needsUpdate = true;
+            // 通知 Three.js 实际绘制的顶点数量
+            activeLine.geometry.setDrawRange(0, drawCount);
+        }
+
+        function clearDrawing() {
+            drawnLines.forEach(line => scene.remove(line));
+            drawnLines.length = 0;
+            activeLine = null;
+            lineVertices.length = 0;
+            isDrawing = false;
+            document.getElementById('status-text').textContent = "画布已清空。等待捏合...";
+        }
+
+        document.getElementById('clear-button').addEventListener('click', clearDrawing);
+        
+        // ====================================================================
+        // 动画循环与尺寸调整
+        // ====================================================================
+        function animate() {
+            requestAnimationFrame(animate);
+            scene.rotation.y += 0.002;
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        window.addEventListener('resize', onWindowResize);
+
+        // ====================================================================
+        // MEDIAPIPE HANDS & 坐标转换
+        // ====================================================================
+        const webcamElement = document.getElementById('webcam');
+        const statusElement = document.getElementById('status-text');
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        hands.onResults(onResults);
+
+        // 启动摄像头
+        const cameraStream = new Camera(webcamElement, {
+            onFrame: async () => {
+                // MediaPipe 在此将视频帧发送给 Hands 模型进行分析
+                await hands.send({image: webcamElement});
+            },
+            // 使用较高的分辨率以提高追踪精度
+            width: 1280,
+            height: 720
+        });
+
+        cameraStream.start().then(() => {
+            statusElement.textContent = "✅ 摄像头已启动。开始绘制请捏合。";
+            onWindowResize(); // 确保启动后尺寸正确
+        }).catch(err => {
+            statusElement.textContent = "❌ 错误：无法访问摄像头。";
+            console.error("Camera access error:", err);
+        });
+        
+        // 工具函数：计算关键点距离 (2D 归一化坐标)
+        function getLandmarkDistance(l1, l2) {
+            return Math.sqrt(Math.pow(l1.x - l2.x, 2) + Math.pow(l1.y - l2.y, 2));
+        }
+
+        // 核心逻辑：手势检测和 3D 转换
+        function onResults(results) {
+            if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+                if (isDrawing) {
+                    isDrawing = false;
+                    statusElement.textContent = "✍️ 停止绘制。";
+                }
+                return;
+            }
+
+            const landmarks = results.multiHandLandmarks[0];
+            const thumbTip = landmarks[4];
+            const indexTip = landmarks[8];
+            
+            const currentPinchDistance = getLandmarkDistance(thumbTip, indexTip);
+            const PINCH_THRESHOLD = 0.05; // 捏合阈值 (0.05 是归一化距离)
+
+            // 坐标转换：将 2D/归一化 MediaPipe 坐标映射到 3D Three.js 世界坐标
+            // Z 坐标是 MediaPipe 提供的伪深度
+            
+            const DEPTH = -5; // 绘制的中心深度
+            const SCALE = 20; // 屏幕到世界的缩放系数
+            
+            // worldX: X 轴镜像和居中处理 (MediaPipe X: 左0->右1)
+            const worldX = -(indexTip.x - 0.5) * SCALE; 
+            // worldY: Y 轴居中和反转处理 (MediaPipe Y: 上0->下1)
+            const worldY = (indexTip.y - 0.5) * SCALE * camera.aspect; 
+            // worldZ: 使用 MediaPipe 的 Z 深度信息进行微调，模拟手向内/向外移动
+            const worldZ = DEPTH + (indexTip.z * 10); 
+
+            // 2. 绘制控制：捏合
+            if (currentPinchDistance < PINCH_THRESHOLD) {
+                if (!isDrawing) {
+                    startNewDrawing();
+                    statusElement.textContent = "🟢 正在绘制中... (捏合)";
+                }
+                // 持续添加点
+                addPointToLine(worldX, worldY, worldZ);
+            } else {
+                if (isDrawing) {
+                    isDrawing = false;
+                    statusElement.textContent = "✍️ 停止绘制。";
+                }
+            }
+        }
+    </script>
+</body>
+</html>
